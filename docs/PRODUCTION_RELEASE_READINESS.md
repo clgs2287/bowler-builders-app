@@ -1,10 +1,23 @@
 # Bowler Builders production release readiness
 
-**November 25, 2026 decision. Staging acceptance is closed. Production
-execution is blocked pending a production-specific migration, rehearsal and
-separate approval.** The application-level Strikefest and same-name average
-checks passed on immutable Preview `017ec5d`. The review below used only
-production catalog reads, counts, dashboard metadata and public asset GETs.
+## Production release complete
+
+Bowler Builders completed its production release on November 28, 2026.
+The reservation cutoff and Phase 3 features passed staging acceptance,
+production migration verification, and production smoke testing.
+
+- Online reservations for single-day tournaments close at 8:00 a.m.
+  Eastern on the scheduled day. Administrator walk-ins and the multi-day
+  mail-in process are preserved. KWT #3 remains closed at its approved
+  capacity.
+- The release verified historical tournaments and financial settings,
+  Strikefest standings and payouts, KWT BOY Points, administrator
+  eligibility controls, and the emergency blank scoresheet generator.
+- Existing reservations and historical records were preserved.
+  Normal application email is enabled in Production. The email guard
+  was verified without sending a delivery test.
+
+## Historical preparation and approval record
 
 ## November 26 finalization
 

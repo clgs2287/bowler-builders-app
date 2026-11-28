@@ -4,6 +4,15 @@ This backlog consolidates synthetic singles, handicap doubles, scratch trios,
 and read-only Strikefest review findings. It does not authorize a production
 change, a formula change, or a redesign.
 
+## November 28 production release closeout
+
+The accepted Phase 3 release is live. Production smoke checks covered
+the single-day reservation cutoff, administrator eligibility controls,
+emergency blank scoresheets, KWT BOY Points, and Strikefest results and
+payouts. Existing reservations and tournament archives were preserved.
+Application email was restored in Production without a delivery test.
+Deferred features and test coverage items retain their existing scope.
+
 ## Completed in Phase 2A
 
 - Side-action brackets distinguish missing scores, entered zeroes, byes, and

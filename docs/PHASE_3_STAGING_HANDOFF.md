@@ -2,6 +2,16 @@
 
 **Staging acceptance closed on Preview `017ec5d` on November 25, 2026.**
 
+## Production handoff complete
+
+The Phase 3 release went live on November 28, 2026. The production
+migration and smoke checks passed. Administrator eligibility controls,
+emergency blank scoresheets, Strikefest payouts, KWT BOY Points, and
+the single-day reservation cutoff were verified. Existing reservations
+and historical tournaments were preserved. Application email was
+restored in Production, and reservation settings were left in place.
+See the [production release summary](PRODUCTION_RELEASE_READINESS.md).
+
 ## Director workflow
 
 - In Schedule or Tournament Setup, expand **Remembered bowling centers** to add a center and select it. Use the same editor to rename it or change its address or active status. The catalog starts with Bayside Bowl, Just-In-Time Recreation, and Interstate Bowling Center. Case and whitespace normalize for duplicate detection. Historical events retain their saved name and address, even if a catalog entry changes.
@@ -131,8 +141,7 @@ Its phase3-final-cleanup-manifest.json lists every deleted ID and all thirteen
 verified files. The local file bytes were rechecked against the final live
 read-only hashes.
 
-Production release remains **blocked**. See
-[production release readiness](PRODUCTION_RELEASE_READINESS.md).
+The initial Preview was blocked. The focused retest below resolved those release blockers.
 
 ## Consolidated browser and concurrency checks
 
