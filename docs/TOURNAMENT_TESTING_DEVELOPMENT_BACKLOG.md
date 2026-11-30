@@ -182,3 +182,19 @@ restoration matched all thirteen baseline counts and SHA-256 hashes.
 Zero synthetic records remained. No application-level release blocker
 remains. See the [staging closure](PHASE_3_STAGING_HANDOFF.md#november-25-staging-acceptance-closure)
 and the [production release sequence](PRODUCTION_RELEASE_READINESS.md#proposed-production-sequence).
+
+## Phase 4 email security follow-up
+
+- Complete a separately approved delivery check for one existing reservation
+  and verify its delivery outcome.
+- Keep announcements paused until the provider's one-click unsubscribe
+  behavior is verified end to end.
+
+## Phase 5 administrator save reliability
+
+- Scope autosave to dirty records and the intended table. Opening, switching, or
+  returning to an administrator workspace should leave unrelated rows and their
+  update timestamps untouched.
+- Test workspace switches, no-op saves, and overlapping administrator edits in
+  staging. Capture both operational-export and full-row fingerprints so
+  acceptance can distinguish content changes from metadata changes.

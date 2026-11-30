@@ -29,7 +29,7 @@ export default defineConfig([
     },
   },
   {
-    files: ['api/**/*.js'],
+    files: ['api/**/*.js', 'lib/**/*.js'],
     extends: [js.configs.recommended],
     languageOptions: {
       globals: {

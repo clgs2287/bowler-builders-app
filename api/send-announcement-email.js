@@ -1,5 +1,6 @@
-import { getReplyToAddress, getSenderAddress, sendEmail } from "./email-provider.js";
-import { signEmail } from "./unsubscribe-announcements.js";
+import { getEmailDeliveryPolicy, getReplyToAddress, getSenderAddress, sendEmail } from "./email-provider.js";
+import { createUnsubscribeUrl, getUnsubscribeSigningKey, normalizeUnsubscribeEmail } from "../lib/announcement-unsubscribe.js";
+import { getUnsubscribeDatabaseConfig } from "../lib/announcement-unsubscribe-store.js";
 
 const getAnnouncementRecipientLimit = () => {
   const configured = Number(process.env.ANNOUNCEMENT_EMAIL_LIMIT || 500);
@@ -31,8 +32,8 @@ const getPublicSiteUrl = () =>
 const normalizeRecipients = (recipients = []) => {
   const byEmail = new Map();
   (Array.isArray(recipients) ? recipients : []).forEach((recipient) => {
-    const email = String(recipient?.email || "").trim().toLowerCase();
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return;
+    const email = normalizeUnsubscribeEmail(recipient?.email);
+    if (!email) return;
     if (!byEmail.has(email)) {
       byEmail.set(email, {
         email,
@@ -89,7 +90,7 @@ const verifyAdmin = async (request) => {
 
 const loadUnsubscribedEmails = async (accessToken = "") => {
   const { url, key } = getSupabaseConfig();
-  if (!url || !key || !accessToken) return new Set();
+  if (!url || !key || !accessToken) throw new Error("Could not verify announcement preferences.");
 
   const unsubscribeResponse = await fetch(`${url.replace(/\/$/, "")}/rest/v1/announcement_unsubscribes?select=email`, {
     headers: {
@@ -98,13 +99,13 @@ const loadUnsubscribedEmails = async (accessToken = "") => {
     },
   });
   const rows = await unsubscribeResponse.json().catch(() => []);
-  if (!unsubscribeResponse.ok || !Array.isArray(rows)) return new Set();
+  if (!unsubscribeResponse.ok || !Array.isArray(rows)) throw new Error("Could not verify announcement unsubscribes.");
   return new Set(rows.map((row) => String(row.email || "").trim().toLowerCase()).filter(Boolean));
 };
 
 const loadSuppressedEmails = async (accessToken = "") => {
   const { url, key } = getSupabaseConfig();
-  if (!url || !key || !accessToken) return new Set();
+  if (!url || !key || !accessToken) throw new Error("Could not verify announcement preferences.");
 
   const suppressedResponse = await fetch(`${url.replace(/\/$/, "")}/rest/v1/announcement_suppressed_emails?select=email`, {
     headers: {
@@ -113,14 +114,13 @@ const loadSuppressedEmails = async (accessToken = "") => {
     },
   });
   const rows = await suppressedResponse.json().catch(() => []);
-  if (!suppressedResponse.ok || !Array.isArray(rows)) return new Set();
+  if (!suppressedResponse.ok || !Array.isArray(rows)) throw new Error("Could not verify announcement suppressions.");
   return new Set(rows.map((row) => String(row.email || "").trim().toLowerCase()).filter(Boolean));
 };
 
-const announcementHtml = ({ subject, message, tournament = {}, recipientEmail = "", flyer = null }) => {
+const announcementHtml = ({ subject, message, tournament = {}, unsubscribeUrl, flyer = null }) => {
   const siteUrl = getPublicSiteUrl();
   const reservationUrl = `${siteUrl}/?view=public&tab=publicreservations`;
-  const unsubscribeUrl = `${siteUrl}/api/unsubscribe-announcements?email=${encodeURIComponent(recipientEmail)}&token=${signEmail(recipientEmail)}`;
   const logoUrl = `${siteUrl}/favicon.jpeg`;
   const tournamentName = tournament.name || "Bowler Builders Tournament";
   const eventDate = tournament.date || "";
@@ -182,7 +182,7 @@ const announcementHtml = ({ subject, message, tournament = {}, recipientEmail = 
               <tr>
                 <td style="padding:0 24px 24px">
                   <a href="${reservationUrl}" style="display:inline-block;background:#0f3f86;color:#ffffff;text-decoration:none;font-weight:900;padding:12px 16px;border:1px solid #0f3f86">Reserve Your Spot</a>
-                  <p style="margin:16px 0 0;color:#64748b;font-size:12px"><a href="${unsubscribeUrl}" style="color:#64748b;text-decoration:underline">Unsubscribe from tournament announcement emails</a></p>
+                  <p style="margin:16px 0 0;color:#64748b;font-size:12px"><a href="${escapeHtml(unsubscribeUrl)}" style="color:#64748b;text-decoration:underline">Unsubscribe from tournament announcement emails</a></p>
                 </td>
               </tr>
             </table>
@@ -217,11 +217,27 @@ export default async function handler(request, response) {
     if (!subject) return response.status(400).json({ error: "Subject is required." });
     if (!message) return response.status(400).json({ error: "Message is required." });
     if (!recipients.length) return response.status(400).json({ error: "No valid recipients were provided." });
+    const policy = getEmailDeliveryPolicy();
+    if (!policy.allowed) {
+      return response.status(200).json({ sent: false, skipped: true, blocked: true, reason: policy.reason });
+    }
+    if (process.env.ANNOUNCEMENT_EMAIL_DELIVERY_ENABLED !== "true") {
+      return response.status(200).json({
+        sent: false, skipped: true, blocked: true,
+        reason: "Announcement email delivery is temporarily disabled. No announcement was sent.",
+      });
+    }
+    const signingKey = getUnsubscribeSigningKey();
+    if (!signingKey || !getUnsubscribeDatabaseConfig()) {
+      return response.status(503).json({ error: "Announcement unsubscribe is not configured. No email was sent." });
+    }
+    const site = new URL(getPublicSiteUrl());
+    if (site.protocol !== "https:" || site.username || site.password) {
+      return response.status(503).json({ error: "Announcement unsubscribe requires an HTTPS site. No email was sent." });
+    }
     const unsubscribedEmails = await loadUnsubscribedEmails(admin.token);
     const suppressedEmails = await loadSuppressedEmails(admin.token);
-    const sendableRecipients = isTest
-      ? recipients
-      : recipients.filter((recipient) => !unsubscribedEmails.has(recipient.email) && !suppressedEmails.has(recipient.email));
+    const sendableRecipients = recipients.filter((recipient) => !unsubscribedEmails.has(recipient.email) && !suppressedEmails.has(recipient.email));
     const skippedUnsubscribed = recipients.filter((recipient) => unsubscribedEmails.has(recipient.email)).length;
     const skippedSuppressed = recipients.filter((recipient) => suppressedEmails.has(recipient.email)).length;
     if (!sendableRecipients.length) return response.status(400).json({ error: "All selected recipients are unsubscribed or suppressed from announcement emails." });
@@ -236,11 +252,16 @@ export default async function handler(request, response) {
     const failed = [];
 
     for (const recipient of sendableRecipients) {
+      const unsubscribeUrl = createUnsubscribeUrl(site.origin, recipient.email, signingKey);
       const result = await sendEmail({
         from,
         to: [recipient.email],
         subject: isTest ? `[Test] ${subject}` : subject,
-        html: announcementHtml({ subject, message, tournament, recipientEmail: recipient.email, flyer }),
+        html: announcementHtml({ subject, message, tournament, unsubscribeUrl, flyer }),
+        messageHeaders: {
+          "List-Unsubscribe": "<" + unsubscribeUrl + ">",
+          "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+        },
         replyTo,
       });
 

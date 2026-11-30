@@ -2124,32 +2124,19 @@ function openReservationOptions(reservationState = {}, scheduleItems = [], now =
     });
 }
 
-async function sendReservationConfirmationEmail({ reservation, reservationState = {}, tournamentInfo = {} }) {
+async function sendReservationConfirmationEmail({ accessToken = "", ...request }) {
   if (import.meta.env.VITE_LOCAL_RESERVATION_TEST === "1") return { skipped: true };
   const response = await fetch("/api/send-reservation-email", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      reservation: {
-        ...reservation,
-        tournamentDate: reservationState.tournamentDate || tournamentInfo.date || "",
-        tournamentStartTime: reservationState.tournamentStartTime || tournamentInfo.startTime || "",
-        tournamentCenter: reservationState.tournamentCenter || tournamentInfo.center || "",
-        tournamentAddress: reservationState.tournamentAddress || tournamentInfo.location || "",
-      },
-      tournament: {
-        name: reservationState.tournamentName || tournamentInfo.name || reservation.tournament || "",
-        date: reservationState.tournamentDate || tournamentInfo.date || "",
-        startTime: reservationState.tournamentStartTime || tournamentInfo.startTime || "",
-        center: reservationState.tournamentCenter || tournamentInfo.center || "",
-        address: reservationState.tournamentAddress || tournamentInfo.location || "",
-      },
-      notificationEmails: reservationState.registrationEmail || "",
-    }),
+    headers: {
+      "Content-Type": "application/json",
+      ...(accessToken ? { Authorization: "Bearer " + accessToken } : {}),
+    },
+    body: JSON.stringify(request),
   });
 
   const result = await response.json().catch(() => ({}));
-  if (!response.ok) {
+  if (!response.ok && result.code !== "PREVIOUS_DELIVERY_UNCERTAIN") {
     throw new Error(result.error || "Reservation email could not be sent.");
   }
   return result;
@@ -2173,6 +2160,9 @@ async function sendPastReservationAnnouncementEmail({ accessToken = "", recipien
   });
 
   const result = await response.json().catch(() => ({}));
+  if (result.blocked) {
+    throw new Error(result.reason || "Announcement email delivery is temporarily disabled.");
+  }
   if (!response.ok && response.status !== 207) {
     throw new Error(result.error || "Announcement email could not be sent.");
   }
@@ -16236,6 +16226,10 @@ function ReservationsTab({
   onRemoveHiddenReservation = () => Promise.resolve(0),
 }) {
   const [rosterNotice, setRosterNotice] = useState("");
+  const [copyRecipients, setCopyRecipients] = useState("");
+  const [copySettingsStatus, setCopySettingsStatus] = useState(null);
+  const [copySettingsKey, setCopySettingsKey] = useState("");
+  const [savingCopySettings, setSavingCopySettings] = useState(false);
   const [deletingReservationId, setDeletingReservationId] = useState(null);
   const [resendingReservationId, setResendingReservationId] = useState(null);
   const [editingReservationId, setEditingReservationId] = useState(null);
@@ -16251,6 +16245,40 @@ function ReservationsTab({
   const [announcementSuppressionStatus, setAnnouncementSuppressionStatus] = useState("");
   const [newSuppressedEmailsText, setNewSuppressedEmailsText] = useState("");
   const currentScheduledTournamentKey = reservationKeyFromState(reservationState);
+  const copySettingsAccessToken = supabaseSession?.access_token;
+  useEffect(() => {
+    if (!supabase || !copySettingsAccessToken || !currentScheduledTournamentKey) return;
+    let cancelled = false;
+    setCopySettingsKey("");
+    supabase.rpc("reservation_email_copy_settings", { p_tournament_id: currentScheduledTournamentKey })
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        setCopySettingsStatus(error ? { tournament: currentScheduledTournamentKey, message: "Confirmation copy settings could not be loaded." } : null);
+        setCopySettingsKey(error ? "" : currentScheduledTournamentKey);
+        setCopyRecipients(error ? "" : data || "");
+      });
+    return () => { cancelled = true; };
+  }, [copySettingsAccessToken, currentScheduledTournamentKey]);
+
+  const saveCopyRecipients = async () => {
+    if (!supabase || copySettingsKey !== currentScheduledTournamentKey) return;
+    setSavingCopySettings(true);
+    setCopySettingsStatus(null);
+    try {
+      const recipients = copyRecipients.split(",").map((email) => email.trim()).filter(Boolean);
+      const { error } = await supabase.rpc("reservation_email_copy_settings", {
+        p_tournament_id: currentScheduledTournamentKey,
+        p_recipients: recipients,
+      });
+      if (error) throw error;
+      setCopySettingsStatus({ tournament: currentScheduledTournamentKey, message: "Confirmation copy settings saved." });
+    } catch (error) {
+      setCopySettingsStatus({ tournament: currentScheduledTournamentKey, message: error.message || "Confirmation copy settings could not be saved." });
+    } finally {
+      setSavingCopySettings(false);
+    }
+  };
+
   const activeDashboardTournamentKey = tournamentInfo.scheduleEventId || (
     tournamentInfo.name || tournamentInfo.date || tournamentInfo.center
       ? reservationTournamentKey({
@@ -16332,7 +16360,7 @@ function ReservationsTab({
     0,
     announcementRecipients.length - announcementUnsubscribedRecipientCount - announcementSuppressedRecipientCount
   );
-  const getFreshAnnouncementAccessToken = async () => {
+  const getFreshAdminAccessToken = async () => {
     if (supabase?.auth?.refreshSession) {
       const refreshed = await supabase.auth.refreshSession().catch(() => null);
       if (refreshed?.data?.session?.access_token) {
@@ -16731,15 +16759,23 @@ function ReservationsTab({
 
     try {
       setResendingReservationId(reservation.id);
-      const emailResult = await sendReservationConfirmationEmail({
-        reservation,
-        reservationState,
-        tournamentInfo: reservationState.publicTournamentInfo || tournamentInfo,
-      });
+      const accessToken = await getFreshAdminAccessToken();
+      if (!accessToken) throw new Error("Sign in as an administrator to resend.");
+      const request = { mode: "resend", reservationId: String(reservation.id), accessToken };
+      let emailResult = await sendReservationConfirmationEmail(request);
+      if (emailResult.code === "PREVIOUS_DELIVERY_UNCERTAIN") {
+        if (!window.confirm("The previous delivery may already have been accepted. Check with the recipient first. Resend anyway?")) {
+          setRosterNotice("No additional confirmation was sent.");
+          return;
+        }
+        emailResult = await sendReservationConfirmationEmail({ ...request, confirmUncertain: true });
+      }
       setRosterNotice(
         emailResult?.skipped
           ? `Confirmation email is not configured, so ${displayName} was not emailed.`
-          : `Confirmation email resent to ${displayName}.`
+          : emailResult.entrantAccepted
+            ? "Confirmation email resent to the saved booking contact."
+            : "The remaining confirmation copies were sent."
       );
     } catch (error) {
       setRosterNotice(`Email resend failed for ${displayName}: ${error.message || "unknown email issue"}`);
@@ -16852,7 +16888,7 @@ function ReservationsTab({
 
     try {
       setAnnouncementSending("test");
-      const accessToken = await getFreshAnnouncementAccessToken();
+      const accessToken = await getFreshAdminAccessToken();
       if (!accessToken) {
         throw new Error("Admin login could not be verified. Please sign out and back in, then try again.");
       }
@@ -16891,7 +16927,7 @@ function ReservationsTab({
 
     try {
       setAnnouncementSending("live");
-      const accessToken = await getFreshAnnouncementAccessToken();
+      const accessToken = await getFreshAdminAccessToken();
       if (!accessToken) {
         throw new Error("Admin login could not be verified. Please sign out and back in, then try again.");
       }
@@ -17052,20 +17088,23 @@ function ReservationsTab({
 
   <div className="space-y-2 md:col-span-2">
     <Label>Confirmation Email Copies</Label>
-
     <Input
-      value={reservationState.registrationEmail || ""}
-      onChange={(e) =>
-        setReservationState((current) => ({
-          ...current,
-          registrationEmail: e.target.value,
-        }))
-      }
+      value={copySettingsKey === currentScheduledTournamentKey ? copyRecipients : ""}
+      onChange={(event) => setCopyRecipients(event.target.value)}
+      disabled={!copySettingsKey || copySettingsKey !== currentScheduledTournamentKey || savingCopySettings}
       placeholder="director@example.com, you@example.com"
     />
+    <Button
+      type="button"
+      onClick={saveCopyRecipients}
+      disabled={!copySettingsKey || copySettingsKey !== currentScheduledTournamentKey || savingCopySettings}
+    >
+      {savingCopySettings ? "Saving copies..." : "Save copy recipients"}
+    </Button>
     <p className="text-xs font-semibold text-blue-700">
-      These addresses receive a copy of each reservation confirmation.
+      These addresses receive copies for the selected tournament. Shared server recipients still receive copies.
     </p>
+    {copySettingsStatus?.tournament === currentScheduledTournamentKey && <p role="status" className="text-xs font-semibold text-blue-700">{copySettingsStatus.message}</p>}
   </div>
 
   <div className="space-y-2 md:col-span-2">
@@ -17827,15 +17866,15 @@ const registrationStatus =
     };
 
     let savedReservation = newReservation;
+    let emailHandoff;
     try {
       setSubmittingReservation(true);
       if (isTeamReservation && !supabase) {
         newReservation.reservationRows = buildTeamReservationRows(newReservation, registrationNumber);
       }
-      savedReservation = {
-        ...newReservation,
-        ...(await Promise.resolve(onReservationSubmit(newReservation))),
-      };
+      const { emailHandoff: handoff, ...booking } = await Promise.resolve(onReservationSubmit(newReservation)) || {};
+      emailHandoff = handoff;
+      savedReservation = { ...newReservation, ...booking };
     } catch (error) {
       alert(error.message || "Could not save this reservation. Please try again.");
       return;
@@ -17878,19 +17917,14 @@ const registrationStatus =
       };
     });
 
-    let emailNotice = "Confirmation email was sent.";
-    try {
-      const emailResult = await sendReservationConfirmationEmail({
-        reservation: savedReservation,
-        reservationState: activeReservationState,
-        tournamentInfo: activeTournamentInfo,
-      });
-      if (emailResult?.skipped) {
-        emailNotice = "Reservation saved. Confirmation email is not configured yet.";
+    let emailNotice = "Reservation saved. Confirmation email is unavailable.";
+    if (emailHandoff) {
+      try {
+        const result = await sendReservationConfirmationEmail({ mode: "initial", ...emailHandoff });
+        if (result.sent) emailNotice = "Confirmation email was sent.";
+      } catch (error) {
+        emailNotice = "Reservation saved. " + (error.message || "Email delivery could not be confirmed.");
       }
-    } catch (error) {
-      emailNotice = `Reservation saved, but email did not send: ${error.message || "unknown email issue"}`;
-      console.warn("Reservation email could not be sent", error);
     }
     setSubmitNotice(emailNotice);
 
@@ -30243,7 +30277,7 @@ const [adminControlRequiresReload, setAdminControlRequiresReload] = useState(fal
   const submitReservationToSupabase = async (reservation) => {
     if (!supabase) return reservation;
     if (reservation.members?.length > 1) {
-      const { data, error } = await supabase.rpc("create_public_team_reservation", { payload: reservation });
+      const { data, error } = await supabase.rpc("create_reservation_with_email_handoff", { payload: reservation });
       if (error) throw error;
       return data;
     }
@@ -30256,7 +30290,7 @@ const [adminControlRequiresReload, setAdminControlRequiresReload] = useState(fal
     if (duplicate) {
       throw new Error(`${getReservationDisplayName(duplicate) || "This bowler"} is already on the reservation list.`);
     }
-    const { data, error } = await supabase.rpc("create_public_reservation", {
+    const { data, error } = await supabase.rpc("create_reservation_with_email_handoff", {
       payload: {
         ...reservation,
         tournamentKey,
