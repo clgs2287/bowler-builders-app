@@ -1,4 +1,5 @@
-import { getReplyToAddress, getSenderAddress, sendEmail, splitEmails } from "./email-provider.js";
+import { createReservationEmailStore, getReservationAuthKey, getReservationEmailDatabaseConfig } from "../lib/reservation-email-store.js";
+import { getEmailDeliveryPolicy, getReplyToAddress, getSenderAddress, sendEmail, splitEmails } from "./email-provider.js";
 
 const escapeHtml = (value = "") =>
   String(value)
@@ -103,68 +104,163 @@ const reservationHtml = ({ reservation = {}, tournament = {} }) => {
   `;
 };
 
-export default async function handler(request, response) {
+const hasControlCharacters = (value) => [...value].some((character) => {
+  const code = character.charCodeAt(0);
+  return code < 32 || code === 127;
+});
+
+const validRequest = (body) => {
+  if (!body || typeof body !== "object" || Array.isArray(body) ||
+      typeof body.reservationId !== "string" || !body.reservationId.trim() ||
+      body.reservationId.length > 240 || hasControlCharacters(body.reservationId)) return false;
+
+  const keys = Object.keys(body);
+  if (body.mode === "initial") {
+    return keys.length === 3 && typeof body.token === "string" && /^[0-9a-f]{64}$/.test(body.token);
+  }
+  return body.mode === "resend" &&
+    keys.every((key) => ["mode", "reservationId", "confirmUncertain"].includes(key)) &&
+    (body.confirmUncertain === undefined || typeof body.confirmUncertain === "boolean");
+};
+
+const normalizeRecipients = (value) => [...new Set(splitEmails(value).map((email) => email.toLowerCase()))]
+  .filter((email) => email.length <= 254 && !hasControlCharacters(email) && /^[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+$/.test(email));
+
+const reportOutcomes = (response, outcomes) => {
+  const states = [outcomes.entrant, outcomes.copy];
+  if (states.includes("pending") || states.includes("unknown")) {
+    return response.status(409).json({ error: "Email delivery could not be confirmed. Check the previous attempt before resending." });
+  }
+  if (states.includes("rejected")) {
+    return response.status(502).json({ error: states.includes("accepted")
+      ? "Only part of the confirmation was accepted for delivery."
+      : "The confirmation was not accepted for delivery." });
+  }
+  if (states.every((state) => state === "skipped")) {
+    return response.status(200).json({ sent: false, skipped: true });
+  }
+  return response.status(200).json({ sent: true, entrantAccepted: outcomes.entrant === "accepted" });
+};
+
+const sendDelivery = async (message) => {
+  try {
+    const result = await sendEmail({ ...message, signal: AbortSignal.timeout(6000) });
+    if (result.skipped) return "rejected";
+    if ([408, 425].includes(result.response.status) || result.response.status >= 500) return "unknown";
+    if (!result.response.ok) return "rejected";
+    if (result.provider === "mailjet") {
+      // A successful HTTP exchange can still include per-message errors.
+      // An incomplete or mixed provider receipt must not be retried automatically.
+      return result.result?.Messages?.[0]?.Status === "success" ? "accepted" : "unknown";
+    }
+    return result.result?.id ? "accepted" : "unknown";
+  } catch {
+    return "unknown";
+  }
+};
+
+export async function handleReservationEmail(request, response, createStore = createReservationEmailStore) {
+  response.setHeader("Cache-Control", "no-store");
   if (request.method !== "POST") {
     response.setHeader("Allow", "POST");
-    return response.status(405).json({ error: "Method not allowed" });
+    return response.status(405).json({ error: "Method not allowed." });
   }
+
+  const body = request.body;
+  if (!validRequest(body)) return response.status(400).json({ error: "Invalid confirmation request." });
+  const policy = getEmailDeliveryPolicy();
+  if (!policy.allowed) {
+    return response.status(200).json({ sent: false, blocked: true, skipped: true, reason: policy.reason });
+  }
+
+  const database = getReservationEmailDatabaseConfig();
+  if (!database) return response.status(503).json({ error: "Confirmation email is unavailable." });
+  const authHeader = request.headers?.authorization;
 
   try {
-    const body = request.body || {};
-    const reservation = body.reservation || {};
-    const tournament = body.tournament || {};
-    const notificationEmails = [...new Set([
-      ...splitEmails(process.env.RESERVATION_NOTIFICATION_EMAILS),
-      ...splitEmails(body.notificationEmails),
-    ])];
-    const to = splitEmails(reservation.email);
-
-    if (!to.length && !notificationEmails.length) {
-      return response.status(400).json({ error: "No email recipients were provided." });
-    }
-
-    const confirmationNumber = reservation.registrationNumber || reservation.confirmationNumber || "";
-    const subject = `Reservation ${confirmationNumber ? `#${confirmationNumber} ` : ""}${reservation.status || "Confirmed"} - ${tournament.name || reservation.tournament || "Tournament"}`;
-    const from = getSenderAddress();
-    const replyTo = getReplyToAddress();
-    const html = reservationHtml({ reservation, tournament });
-    const sendProviderEmail = async ({ recipients, emailSubject }) =>
-      sendEmail({
-        from,
-        to: recipients,
-        subject: emailSubject,
-        html,
-        replyTo,
+    let actor = null;
+    if (body.mode === "resend") {
+      if (typeof authHeader !== "string" || authHeader.length > 4096 || !/^Bearer [A-Za-z0-9._-]+$/.test(authHeader)) {
+        return response.status(401).json({ error: "Sign in as an administrator to resend." });
+      }
+      const authKey = getReservationAuthKey();
+      if (!authKey) throw new Error("Administrator verification is unavailable.");
+      const userResponse = await fetch(database.origin + "/auth/v1/user", {
+        redirect: "error",
+        headers: { apikey: authKey, Authorization: authHeader },
+        signal: AbortSignal.timeout(5000),
       });
-
-    const sends = [];
-    if (to.length) sends.push({ kind: "entrant", result: await sendProviderEmail({ recipients: to, emailSubject: subject }) });
-    if (notificationEmails.length) sends.push({ kind: "copy", result: await sendProviderEmail({ recipients: notificationEmails, emailSubject: `Copy: ${subject}` }) });
-
-    const skipped = sends.find((item) => item.result?.skipped);
-    if (skipped) {
-      return response.status(200).json({ sent: false, skipped: true, reason: skipped.result.reason, results: sends });
+      if ([401, 403].includes(userResponse.status)) {
+        return response.status(401).json({ error: "The administrator session could not be verified." });
+      }
+      if (!userResponse.ok) throw new Error("Administrator verification is unavailable.");
+      actor = (await userResponse.json())?.id;
+      if (typeof actor !== "string" || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(actor)) return response.status(401).json({ error: "The administrator session could not be verified." });
     }
 
-    const results = sends.map(({ kind, result }) => ({
-      kind,
-      provider: result.provider,
-      ok: result.response.ok,
-      status: result.response.status,
-      result: result.result,
-    }));
-    const failed = results.find((item) => !item.ok);
-    if (failed) {
-      return response.status(failed.status).json({
-        error: failed.result?.Messages?.[0]?.Errors?.[0]?.ErrorMessage || failed.result?.message || `${failed.kind} email could not be sent.`,
-        details: failed.result,
-        provider: failed.provider,
-        results,
+    const store = createStore(database.connection);
+    const claim = await store.claim({
+      reservationId: body.reservationId,
+      token: body.mode === "initial" ? body.token : null,
+      actor,
+      confirmUncertain: body.confirmUncertain === true,
+    });
+    if (claim?.state === "denied") return response.status(403).json({ error: "Confirmation request is not authorized." });
+    if (claim?.state === "limited" || claim?.state === "cooldown") {
+      return response.status(429).json({ error: "Too many confirmation requests. Try again in a few minutes." });
+    }
+    if (claim?.state === "uncertain") {
+      return response.status(409).json({
+        code: "PREVIOUS_DELIVERY_UNCERTAIN",
+        error: "The previous delivery may already have been accepted.",
       });
     }
+    if (claim?.state === "existing") return reportOutcomes(response, claim);
+    if (claim?.state === "already_handled") return response.status(200).json({ sent: false, skipped: true });
+    if (claim?.state !== "claimed") throw new Error("Reservation email was not claimed.");
 
-    return response.status(200).json({ sent: true, provider: results[0]?.provider || "none", results });
-  } catch (error) {
-    return response.status(500).json({ error: error.message || "Email could not be sent." });
+    const { reservation, tournament } = claim;
+    const entrant = normalizeRecipients(reservation.email);
+    // A saved reservation has a single contact address. A comma must never turn
+    // that field into a mailing list.
+    const to = entrant.length === 1 && !reservation.email.includes(",") ? entrant : [];
+    const copies = (to.length ? normalizeRecipients([process.env.RESERVATION_NOTIFICATION_EMAILS, claim.copyRecipients].filter(Boolean).join(",")) : [])
+      .filter((email) => !to.includes(email)).slice(0, 20);
+    const number = reservation.confirmationNumber;
+    const subject = ("Reservation " + (number ? "#" + number + " " : "") + reservation.status + " - " + tournament.name)
+      .replace(/[\r\n]+/g, " ").slice(0, 240);
+    const message = {
+      from: getSenderAddress(),
+      replyTo: getReplyToAddress(),
+      html: reservationHtml({ reservation, tournament }),
+    };
+    const dispatch = async (delivery, recipients, deliverySubject) => {
+      if (claim[delivery] !== "pending") return claim[delivery];
+      const outcome = recipients.length
+        ? await sendDelivery({ ...message, to: recipients, subject: deliverySubject })
+        : delivery === "copy" ? "skipped" : "rejected";
+      try {
+        await store.finish({
+          attemptId: claim.attemptId,
+          delivery,
+          outcome,
+        });
+        return outcome;
+      } catch {
+        // Keep the durable claim. A tracking failure never authorizes re-delivery.
+        return "unknown";
+      }
+    };
+    const [entrantOutcome, copyOutcome] = await Promise.all([
+      dispatch("entrant", to, subject),
+      dispatch("copy", copies, "Copy: " + subject),
+    ]);
+    return reportOutcomes(response, { entrant: entrantOutcome, copy: copyOutcome });
+  } catch {
+    return response.status(503).json({ error: "Confirmation email is unavailable. The reservation was not changed." });
   }
+}
+
+export default function handler(request, response) {
+  return handleReservationEmail(request, response);
 }

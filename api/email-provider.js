@@ -70,7 +70,7 @@ export const getReplyToAddress = () => {
   return configuredReplyTo.trim() || undefined;
 };
 
-const sendMailjetEmail = async ({ from, to, subject, html, replyTo }) => {
+const sendMailjetEmail = async ({ from, to, subject, html, replyTo, signal, messageHeaders }) => {
   const apiKey = process.env.MAILJET_API_KEY;
   const secretKey = process.env.MAILJET_SECRET_KEY;
   if (!apiKey || !secretKey) return null;
@@ -81,6 +81,7 @@ const sendMailjetEmail = async ({ from, to, subject, html, replyTo }) => {
 
   const response = await fetch(MAILJET_ENDPOINT, {
     method: "POST",
+    signal,
     headers: {
       Authorization: `Basic ${auth}`,
       "Content-Type": "application/json",
@@ -95,6 +96,7 @@ const sendMailjetEmail = async ({ from, to, subject, html, replyTo }) => {
           To: to.map((email) => ({ Email: email })),
           Subject: subject,
           HTMLPart: html,
+          ...(messageHeaders ? { Headers: messageHeaders } : {}),
           ...(reply?.email ? { ReplyTo: { Email: reply.email, ...(reply.name ? { Name: reply.name } : {}) } } : {}),
         },
       ],
@@ -105,12 +107,13 @@ const sendMailjetEmail = async ({ from, to, subject, html, replyTo }) => {
   return { provider: "mailjet", response, result };
 };
 
-const sendResendEmail = async ({ from, to, subject, html, replyTo }) => {
+const sendResendEmail = async ({ from, to, subject, html, replyTo, signal, messageHeaders }) => {
   const apiKey = process.env.RESEND_API_KEY;
   if (!apiKey) return null;
 
   const response = await fetch(RESEND_ENDPOINT, {
     method: "POST",
+    signal,
     headers: {
       Authorization: `Bearer ${apiKey}`,
       "Content-Type": "application/json",
@@ -120,6 +123,7 @@ const sendResendEmail = async ({ from, to, subject, html, replyTo }) => {
       to,
       subject,
       html,
+      ...(messageHeaders ? { headers: messageHeaders } : {}),
       ...(replyTo ? { reply_to: replyTo } : {}),
     }),
   });
@@ -128,7 +132,7 @@ const sendResendEmail = async ({ from, to, subject, html, replyTo }) => {
   return { provider: "resend", response, result };
 };
 
-export const sendEmail = async ({ from, to, subject, html, replyTo }) => {
+export const sendEmail = async ({ from, to, subject, html, replyTo, signal, messageHeaders }) => {
   const recipients = splitEmails(Array.isArray(to) ? to.join(",") : to);
   if (!recipients.length) throw new Error("No email recipients were provided.");
 
@@ -142,10 +146,10 @@ export const sendEmail = async ({ from, to, subject, html, replyTo }) => {
     };
   }
 
-  const mailjet = await sendMailjetEmail({ from, to: recipients, subject, html, replyTo });
+  const mailjet = await sendMailjetEmail({ from, to: recipients, subject, html, replyTo, signal, messageHeaders });
   if (mailjet) return mailjet;
 
-  const resend = await sendResendEmail({ from, to: recipients, subject, html, replyTo });
+  const resend = await sendResendEmail({ from, to: recipients, subject, html, replyTo, signal, messageHeaders });
   if (resend) return resend;
 
   return {

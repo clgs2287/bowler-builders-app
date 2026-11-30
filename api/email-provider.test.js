@@ -9,6 +9,7 @@ import sendAdminRequestEmail from "./send-admin-request-email.js";
 const emailEnvironmentKeys = [
   "VERCEL_ENV",
   "EMAIL_DELIVERY_ENABLED",
+  "ANNOUNCEMENT_EMAIL_DELIVERY_ENABLED",
   "BOWLER_BUILDERS_PRODUCTION_SUPABASE_PROJECT_REF",
   "SUPABASE_URL",
   "VITE_SUPABASE_URL",
@@ -120,10 +121,34 @@ test("every current delivery endpoint uses the centralized guarded sender", asyn
   }
 });
 
+test("administrator access notifications still send when announcements are disabled", async () => {
+  await withEnvironment({
+    VERCEL_ENV: "production",
+    EMAIL_DELIVERY_ENABLED: "true",
+    ANNOUNCEMENT_EMAIL_DELIVERY_ENABLED: "false",
+    BOWLER_BUILDERS_PRODUCTION_SUPABASE_PROJECT_REF: "production-project",
+    VITE_SUPABASE_URL: "https://production-project.supabase.co",
+    MAILJET_API_KEY: "synthetic-key",
+    MAILJET_SECRET_KEY: "synthetic-secret",
+    ADMIN_APPROVAL_EMAILS: "admin@example.invalid",
+  }, async () => {
+    const providerCalls = [];
+    globalThis.fetch = async (url, request) => {
+      providerCalls.push({ url, recipients: JSON.parse(request.body).Messages[0].To });
+      return jsonResponse({ Messages: [{ Status: "success" }] });
+    };
+    const notification = responseRecorder();
+    await sendAdminRequestEmail({ method: "POST", body: { email: "requester@example.invalid" } }, notification.response);
+    assert.equal(notification.state.body.sent, true);
+    assert.deepEqual(providerCalls, [{ url: "https://api.mailjet.com/v3.1/send", recipients: [{ Email: "admin@example.invalid" }] }]);
+  });
+});
+
 test("all delivery endpoints report blocked delivery in Preview without contacting an email provider", async () => {
   await withEnvironment({
     VERCEL_ENV: "preview",
     EMAIL_DELIVERY_ENABLED: "true",
+    ANNOUNCEMENT_EMAIL_DELIVERY_ENABLED: "true",
     BOWLER_BUILDERS_PRODUCTION_SUPABASE_PROJECT_REF: "production-project",
     VITE_SUPABASE_URL: "https://staging-project.supabase.co",
     VITE_SUPABASE_PUBLISHABLE_KEY: "synthetic-publishable-key",
@@ -147,10 +172,10 @@ test("all delivery endpoints report blocked delivery in Preview without contacti
     const reservation = responseRecorder();
     await sendReservationEmail({
       method: "POST",
-      body: { reservation: { email: "bowler@example.invalid", name: "Synthetic Bowler" }, tournament: { name: "Synthetic Tournament" } },
+      body: { mode: "initial", reservationId: "synthetic-booking", token: "a".repeat(64) },
     }, reservation.response);
     assert.equal(reservation.state.statusCode, 200);
-    assert.equal(reservation.state.body.blocked, undefined);
+    assert.equal(reservation.state.body.blocked, true);
     assert.equal(reservation.state.body.skipped, true);
 
     const adminRequest = responseRecorder();
